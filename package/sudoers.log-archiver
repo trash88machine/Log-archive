@@ -1,0 +1,5 @@
+# Разрешение для пользователя user-11-XX запускать скрипт архивации логов
+# без ввода пароля
+user-12-24 ALL=(root) NOPASSWD: /usr/local/bin/log-archiver
+user-12-24 ALL=(root) NOPASSWD: /usr/local/bin/log-archiver --dry-run
+user-12-24 ALL=(root) NOPASSWD: /usr/local/bin/log-archiver --retention *

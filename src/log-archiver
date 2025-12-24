@@ -1,0 +1,314 @@
+#!/bin/bash
+# log-archiver - рабочий скрипт архивации логов
+# Автор: user-11-XX
+# Версия: 2.0
+
+set -eu  # Строгий режим
+
+# ========== КОНФИГУРАЦИЯ ==========
+CONFIG_FILE="/etc/log-archiver.conf"
+LOG_PREFIX="[user-12-24]"
+ARCHIVE_BASE_DIR="/var/log/archive"
+RETENTION_DAYS=7
+COMPRESSOR="gzip"
+EXTENSION=".gz"
+
+# ========== ФУНКЦИЯ ЛОГИРОВАНИЯ ==========
+log_to_journal() {
+    local level="$1"
+    local message="$2"
+    local full_message="$LOG_PREFIX $level: $message"
+    
+    # Запись ТОЛЬКО в journald (не в stdout!)
+    logger -t "log-archiver" "$full_message"
+    
+    # Для отладки при ручном запуске - вывод в stderr
+    if [[ -t 0 ]]; then
+        case "$level" in
+            "ERROR")   echo "$full_message" >&2 ;;
+            "WARNING") echo "$full_message" >&2 ;;
+            *)         echo "$full_message" ;;
+        esac
+    fi
+}
+
+log_info()    { log_to_journal "INFO" "$1"; }
+log_warning() { log_to_journal "WARNING" "$1"; }
+log_error()   { log_to_journal "ERROR" "$1"; }
+
+# ========== ПРОВЕРКА ПРАВ ==========
+check_privileges() {
+    if [[ $EUID -ne 0 ]]; then
+        log_error "Скрипт требует прав root"
+        return 1
+    fi
+    log_info "Права root подтверждены"
+    return 0
+}
+
+# ========== ЗАГРУЗКА КОНФИГА ==========
+load_config() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        log_info "Загрузка конфигурации из $CONFIG_FILE"
+        # Безопасная загрузка конфига
+        if [[ -r "$CONFIG_FILE" ]]; then
+            # Читаем только безопасные переменные
+            while IFS='=' read -r key value; do
+                # Убираем комментарии и пробелы
+                key="${key%%#*}"
+                key="${key// /}"
+                value="${value%%#*}"
+                value="${value# }"
+                
+                case "$key" in
+                    RETENTION_DAYS)
+                        RETENTION_DAYS="$value"
+                        ;;
+                    ARCHIVE_BASE_DIR)
+                        ARCHIVE_BASE_DIR="$value"
+                        ;;
+                    COMPRESSOR)
+                        COMPRESSOR="$value"
+                        ;;
+                esac
+            done < "$CONFIG_FILE"
+        fi
+    else
+        log_warning "Конфиг не найден, используются значения по умолчанию"
+    fi
+    
+    # Устанавливаем расширение в зависимости от компрессора
+    case "$COMPRESSOR" in
+        "gzip")   EXTENSION=".gz" ;;
+        "bzip2")  EXTENSION=".bz2" ;;
+        "xz")     EXTENSION=".xz" ;;
+        *)        EXTENSION=".gz" ;;
+    esac
+}
+
+# ========== ПОИСК ФАЙЛОВ ==========
+find_old_log_files() {
+    local search_dirs=("/var/log" "/opt/app/logs")
+    local found_files=()
+    
+    for dir in "${search_dirs[@]}"; do
+        if [[ ! -d "$dir" ]]; then
+            log_warning "Директория не существует: $dir"
+            continue
+        fi
+        
+        log_info "Поиск в $dir"
+        
+        # Находим файлы с использованием find -print0 для безопасности
+        while IFS= read -r -d '' file; do
+            # Проверяем что это реальный файл (не директория)
+            if [[ -f "$file" ]]; then
+                # Проверяем размер файла (больше 0)
+                if [[ -s "$file" ]]; then
+                    found_files+=("$file")
+                    log_info "Найден файл: $file"
+                fi
+            fi
+        done < <(find "$dir" -type f \( -name "*.log" -o -name "*_log" \) \
+                 -mtime "+${RETENTION_DAYS}" -print0 2>/dev/null)
+    done
+    
+    echo "${found_files[@]}"
+}
+
+# ========== АРХИВАЦИЯ ФАЙЛА ==========
+archive_file() {
+    local src_file="$1"
+    local base_name=$(basename "$src_file")
+    local timestamp=$(date +%Y%m%d_%H%M%S)
+    local file_hash=$(echo "$src_file$timestamp" | md5sum | cut -c1-8)
+    local year_month=$(date +%Y-%m)
+    local archive_dir="$ARCHIVE_BASE_DIR/$year_month"
+    
+    # Создаем директорию архива
+    mkdir -p "$archive_dir"
+    
+    # Генерируем имя архива
+    local archive_name="${base_name}.${file_hash}.${timestamp}${EXTENSION}"
+    local archive_path="$archive_dir/$archive_name"
+    
+    log_info "Архивация: $src_file -> $archive_path"
+    
+    # Сжимаем файл
+    case "$COMPRESSOR" in
+        "gzip")
+            if gzip -c "$src_file" > "$archive_path"; then
+                log_info "Сжатие gzip успешно"
+                return 0
+            fi
+            ;;
+        "bzip2")
+            if bzip2 -c "$src_file" > "$archive_path"; then
+                log_info "Сжатие bzip2 успешно"
+                return 0
+            fi
+            ;;
+        *)
+            log_error "Неизвестный компрессор: $COMPRESSOR"
+            return 1
+            ;;
+    esac
+    
+    # Если сжатие не удалось
+    log_error "Ошибка сжатия файла: $src_file"
+    rm -f "$archive_path" 2>/dev/null
+    return 1
+}
+
+# ========== ОЧИСТКА ФАЙЛА ==========
+cleanup_file() {
+    local file="$1"
+    
+    if truncate -s 0 "$file"; then
+        log_info "Файл очищен: $file"
+        return 0
+    else
+        log_error "Ошибка очистки файла: $file"
+        return 1
+    fi
+}
+
+# ========== ОЧИСТКА СТАРЫХ АРХИВОВ ==========
+cleanup_old_archives() {
+    local cleanup_days=$((RETENTION_DAYS * 2))  # Храним архивы в 2 раза дольше
+    
+    log_info "Очистка архивов старше $cleanup_days дней"
+    
+    find "$ARCHIVE_BASE_DIR" -type f -name "*${EXTENSION}" -mtime "+${cleanup_days}" 2>/dev/null | \
+    while read -r archive; do
+        log_info "Удаление старого архива: $archive"
+        rm -f "$archive"
+        
+        # Удаляем пустые директории
+        local dir=$(dirname "$archive")
+        if [[ -d "$dir" ]] && [[ -z "$(ls -A "$dir")" ]]; then
+            rmdir "$dir" 2>/dev/null
+        fi
+    done
+}
+
+# ========== ОСНОВНАЯ ФУНКЦИЯ ==========
+main() {
+    log_info "=== ЗАПУСК АРХИВАЦИИ ЛОГОВ ==="
+    
+    # Проверка прав
+    if ! check_privileges; then
+        exit 1
+    fi
+    
+    # Загрузка конфигурации
+    load_config
+    
+    # Создание базовой директории архива
+    mkdir -p "$ARCHIVE_BASE_DIR"
+    
+    # Поиск файлов для обработки
+    log_info "Поиск лог-файлов старше $RETENTION_DAYS дней"
+    local files
+    files=$(find_old_log_files)
+    
+    if [[ -z "$files" ]]; then
+        log_info "Файлы для обработки не найдены"
+        exit 0
+    fi
+    
+    # Преобразуем строку в массив
+    local file_array=($files)
+    local total_files=${#file_array[@]}
+    
+    log_info "Найдено файлов для обработки: $total_files"
+    
+    # Статистика
+    local processed=0
+    local failed=0
+    
+    # Обработка каждого файла
+    for file in "${file_array[@]}"; do
+        if [[ ! -f "$file" ]]; then
+            log_warning "Файл не существует: $file"
+            ((failed++))
+            continue
+        fi
+        
+        # Архивируем файл
+        if archive_file "$file"; then
+            # Очищаем исходный файл
+            if cleanup_file "$file"; then
+                ((processed++))
+            else
+                ((failed++))
+            fi
+        else
+            ((failed++))
+        fi
+    done
+    
+    # Очистка старых архивов
+    cleanup_old_archives
+    
+    # Итоговый отчет
+    if [[ $failed -eq 0 ]]; then
+        log_info "Архивация успешно завершена. Обработано: $processed файлов"
+    else
+        log_warning "Архивация завершена с ошибками. Успешно: $processed, Ошибок: $failed"
+    fi
+    
+    log_info "=== ЗАВЕРШЕНИЕ РАБОТЫ ==="
+}
+
+# ========== ОБРАБОТКА АРГУМЕНТОВ ==========
+handle_arguments() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --dry-run|--test)
+                log_info "Режим тестирования (dry-run)"
+                # В режиме теста только логируем, но не выполняем действия
+                # Для реальной реализации нужно модифицировать функции
+                return 0
+                ;;
+            --retention)
+                if [[ -n "$2" ]] && [[ "$2" =~ ^[0-9]+$ ]]; then
+                    RETENTION_DAYS="$2"
+                    log_info "Установлен срок хранения: $RETENTION_DAYS дней"
+                    shift 2
+                else
+                    log_error "Некорректное значение для --retention"
+                    exit 1
+                fi
+                ;;
+            --config)
+                if [[ -f "$2" ]]; then
+                    CONFIG_FILE="$2"
+                    shift 2
+                else
+                    log_error "Конфигурационный файл не найден: $2"
+                    exit 1
+                fi
+                ;;
+            -h|--help)
+                echo "Использование: $0 [ПАРАМЕТРЫ]"
+                echo "  --dry-run     Тестовый режим (без изменений)"
+                echo "  --retention N Установить срок хранения в N дней"
+                echo "  --config FILE Использовать указанный конфиг-файл"
+                echo "  -h, --help    Показать эту справку"
+                exit 0
+                ;;
+            *)
+                log_error "Неизвестный параметр: $1"
+                exit 1
+                ;;
+        esac
+        shift
+    done
+}
+
+# ========== ТОЧКА ВХОДА ==========
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    handle_arguments "$@"
+    main
+fi

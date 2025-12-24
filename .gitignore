@@ -1,0 +1,9 @@
+*.rpm
+rpmbuild/
+*.tar.gz
+*.swp
+*.tmp
+.DS_Store
+.vscode/
+__pycache__/
+*.pyc

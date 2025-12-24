@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Log Archiver daily
+Documentation=man:systemd.timer(5)
+Requires=log-archiver.service
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

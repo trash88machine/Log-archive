@@ -1,0 +1,23 @@
+[Unit]
+Description=Log Archiver Service
+Documentation=man:logger(1)
+After=network.target
+Requires=network.target
+
+[Service]
+Type=oneshot
+User=user-12-24
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+Environment="CONFIG_FILE=/etc/log-archiver.conf"
+ExecStart=/usr/bin/sudo /usr/local/bin/log-archiver
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=log-archiver
+
+# Безопасность
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/log/archive /var/log
+
+[Install]
+WantedBy=multi-user.target
